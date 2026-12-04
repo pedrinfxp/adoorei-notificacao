@@ -37,6 +37,8 @@ const customQueue = [];
 let rainTimer = null;
 let rainCount = 0;
 let bodyManuallyEdited = false;
+let cachedVapidPublicKey = null;
+let activeAbortController = null;
 
 function isIOSDevice() {
   return (
@@ -80,6 +82,25 @@ function clearUiTimers() {
   while (uiTimers.length) clearTimeout(uiTimers.pop());
 }
 
+function urlBase64ToUint8Array(base64String) {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function uint8ArraysEqual(a, b) {
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 async function getRegistration() {
   if (!("serviceWorker" in navigator)) {
     throw new Error("Service Workers não são suportados neste navegador.");
@@ -93,11 +114,60 @@ function getActiveWorker(reg) {
   return reg.active || navigator.serviceWorker.controller || reg.waiting || reg.installing;
 }
 
+async function fetchVapidPublicKey() {
+  if (cachedVapidPublicKey) return cachedVapidPublicKey;
+  const res = await fetch("/api/vapid-public-key", { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error("Endpoint /api/vapid-public-key indisponível.");
+  }
+  const data = await res.json();
+  if (!data?.publicKey) {
+    throw new Error("Chave pública VAPID não encontrada.");
+  }
+  cachedVapidPublicKey = data.publicKey;
+  return cachedVapidPublicKey;
+}
+
+async function getOrCreatePushSubscription({ forceRefresh = false } = {}) {
+  const reg = await getRegistration();
+  if (!("pushManager" in reg)) {
+    return null;
+  }
+
+  const publicKey = await fetchVapidPublicKey();
+  const appServerKey = urlBase64ToUint8Array(publicKey);
+
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && forceRefresh) {
+    await sub.unsubscribe().catch(() => {});
+    sub = null;
+  } else if (sub && sub.options?.applicationServerKey) {
+    const existingKey = new Uint8Array(sub.options.applicationServerKey);
+    if (!uint8ArraysEqual(existingKey, appServerKey)) {
+      await sub.unsubscribe().catch(() => {});
+      sub = null;
+    }
+  }
+
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: appServerKey,
+    });
+  }
+
+  return sub.toJSON();
+}
+
 async function cancelAllScheduled() {
   clearUiTimers();
   if (rainTimer) {
     clearTimeout(rainTimer);
     rainTimer = null;
+  }
+  if (activeAbortController) {
+    activeAbortController.abort();
+    activeAbortController = null;
   }
   try {
     const reg = await navigator.serviceWorker.getRegistration("/");
@@ -139,12 +209,49 @@ function makeNotifOptions(body, tagPrefix = "adoorei") {
   };
 }
 
-async function fireOne({ title, body, tagPrefix = "adoorei" }) {
+async function sendViaWebPush(items, { signal } = {}) {
+  let subscription = await getOrCreatePushSubscription();
+  if (!subscription) {
+    throw new Error("PushManager indisponível neste navegador.");
+  }
+
+  const payloadItems = items.map((item, idx) => ({
+    delaySec: Math.max(0, Number(item.delaySec) || 0),
+    title: item.title,
+    body: item.body,
+    tag: `${item.tagPrefix || "adoorei"}-${Date.now()}-${idx}-${Math.random()
+      .toString(36)
+      .slice(2, 6)}`,
+  }));
+
+  const postPush = async (sub) =>
+    fetch("/api/push", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ subscription: sub, items: payloadItems }),
+      keepalive: true,
+      signal,
+    });
+
+  let res = await postPush(subscription);
+
+  if (res.status === 410) {
+    subscription = await getOrCreatePushSubscription({ forceRefresh: true });
+    res = await postPush(subscription);
+  }
+
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData?.message || `Erro no push (${res.status})`);
+  }
+
+  return res.json();
+}
+
+async function fireLocalFallback({ title, body, tagPrefix = "adoorei" }) {
   const reg = await getRegistration();
   const options = makeNotifOptions(body, tagPrefix);
   const worker = getActiveWorker(reg);
-
-  pulsePreview(title, body);
 
   if (worker) {
     worker.postMessage({
@@ -156,54 +263,74 @@ async function fireOne({ title, body, tagPrefix = "adoorei" }) {
   }
 }
 
+async function fireOne({ title, body, tagPrefix = "adoorei" }) {
+  pulsePreview(title, body);
+  try {
+    await sendViaWebPush([{ delaySec: 0, title, body, tagPrefix }]);
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    await fireLocalFallback({ title, body, tagPrefix });
+  }
+}
+
 async function scheduleBatch(items, onDoneMessage = "Sequência finalizada.") {
   await cancelAllScheduled();
   await ensurePermission();
-  const reg = await getRegistration();
-  const worker = getActiveWorker(reg);
-
-  const normalized = items.map((item, idx) => ({
-    delayMs: Math.max(0, Number(item.delaySec) || 0) * 1000,
-    title: item.title,
-    options: makeNotifOptions(item.body, `seq-${idx}`),
-  }));
-
-  if (worker) {
-    worker.postMessage({
-      type: "SCHEDULE_BATCH",
-      payload: { items: normalized },
-    });
-  } else {
-    for (const entry of normalized) {
-      uiTimers.push(
-        setTimeout(() => {
-          reg.showNotification(entry.title, entry.options);
-        }, entry.delayMs)
-      );
-    }
-  }
 
   // Keep UI preview & status synced while app is visible
-  normalized.forEach((entry, idx) => {
+  items.forEach((item, idx) => {
+    const delayMs = Math.max(0, Number(item.delaySec) || 0) * 1000;
     uiTimers.push(
       setTimeout(() => {
-        const orig = items[idx];
-        pulsePreview(orig.title, orig.body);
-        setStatus(`Enviando (${idx + 1}/${items.length}): ${orig.body}`, "active");
-      }, entry.delayMs)
+        pulsePreview(item.title, item.body);
+        setStatus(`Enviando (${idx + 1}/${items.length}): ${item.body}`, "active");
+      }, delayMs)
     );
   });
 
-  const maxDelayMs = normalized.reduce((max, x) => Math.max(max, x.delayMs), 0);
-  uiTimers.push(
-    setTimeout(() => {
-      setStatus(onDoneMessage, "done");
-    }, maxDelayMs + 800)
-  );
+  try {
+    activeAbortController = new AbortController();
+    await sendViaWebPush(items, { signal: activeAbortController.signal });
+    setStatus(onDoneMessage, "done");
+  } catch (err) {
+    if (err.name === "AbortError") return;
+
+    // Fallback to local Service Worker scheduling if API is unreachable
+    const reg = await getRegistration();
+    const worker = getActiveWorker(reg);
+    const normalized = items.map((item, idx) => ({
+      delayMs: Math.max(0, Number(item.delaySec) || 0) * 1000,
+      title: item.title,
+      options: makeNotifOptions(item.body, `seq-${idx}`),
+    }));
+
+    if (worker) {
+      worker.postMessage({
+        type: "SCHEDULE_BATCH",
+        payload: { items: normalized },
+      });
+    } else {
+      for (const entry of normalized) {
+        uiTimers.push(
+          setTimeout(() => {
+            reg.showNotification(entry.title, entry.options);
+          }, entry.delayMs)
+        );
+      }
+    }
+
+    const maxDelayMs = normalized.reduce((max, x) => Math.max(max, x.delayMs), 0);
+    uiTimers.push(
+      setTimeout(() => {
+        setStatus(`${onDoneMessage} (modo local)`, "done");
+      }, maxDelayMs + 800)
+    );
+  } finally {
+    activeAbortController = null;
+  }
 }
 
 function populateSelects() {
-  // Scenarios
   for (const [key, scenario] of Object.entries(SCENARIOS)) {
     const opt = document.createElement("option");
     opt.value = key;
@@ -211,7 +338,6 @@ function populateSelects() {
     scenarioSelect.appendChild(opt);
   }
 
-  // Title presets
   ADOOREI_TITLES.forEach((phrase) => {
     const opt = document.createElement("option");
     opt.value = phrase;
@@ -225,7 +351,6 @@ function populateSelects() {
 
   customTitle.value = ADOOREI_TITLES[0];
 
-  // Payment methods
   PAYMENT_METHODS.forEach((method) => {
     const opt = document.createElement("option");
     opt.value = method;
@@ -257,7 +382,7 @@ function renderCustomQueue() {
   btnQueueClear.hidden = false;
   customQueueEl.replaceChildren();
 
-  customQueue.forEach((item, i) => {
+  customQueue.forEach((item) => {
     const li = document.createElement("li");
     li.textContent = `+${item.delaySec}s · ${item.title} — ${item.body}`;
     customQueueEl.appendChild(li);
@@ -318,7 +443,10 @@ function setupCustomForm() {
         await fireOne(item);
         setStatus("Venda enviada agora.", "done");
       } else {
-        setStatus(`Agendada para daqui a ${item.delaySec}s (pode bloquear a tela)…`, "active");
+        setStatus(
+          `Agendada para daqui a ${item.delaySec}s — pode sair do app ou bloquear a tela!`,
+          "active"
+        );
         await scheduleBatch([item], "Venda agendada enviada.");
       }
     } catch (err) {
@@ -353,7 +481,10 @@ function setupCustomForm() {
       if (customQueue.length === 0) {
         throw new Error("A fila está vazia. Adicione vendas primeiro.");
       }
-      setStatus(`Rodando fila (${customQueue.length} vendas)…`, "active");
+      setStatus(
+        `Rodando fila (${customQueue.length} vendas) — pode sair do app!`,
+        "active"
+      );
       await scheduleBatch(customQueue, "Fila de vendas finalizada.");
     } catch (err) {
       setStatus(err.message, "error");
@@ -379,57 +510,53 @@ function pickRainAmount() {
     max = 497.0;
   }
   const raw = min + Math.random() * (max - min);
-  // Realistic psychological pricing endings (.80, .90, .00, or exact cents)
   const endings = [0.8, 0.9, 0.0, 0.48, 0.69];
   const base = Math.floor(raw);
   const ending = endings[Math.floor(Math.random() * endings.length)];
   return formatCurrencyBR(base + ending);
 }
 
-function nextRainDelayMs() {
+function nextRainDelaySec() {
   const val = rainIntervalSelect.value;
   if (val === "random") {
-    return 3000 + Math.floor(Math.random() * 5000);
+    return 3 + Math.floor(Math.random() * 5);
   }
-  return Number(val) || 5000;
+  return Math.max(2, Math.round((Number(val) || 5000) / 1000));
+}
+
+function buildRainWave(maxDurationSec = 45) {
+  const wave = [];
+  let cursor = 0;
+  while (cursor <= maxDurationSec && wave.length < 12) {
+    const title = ADOOREI_TITLES[Math.floor(Math.random() * ADOOREI_TITLES.length)];
+    const method = Math.random() < 0.78 ? "Pix" : "Cartão de crédito";
+    const amount = pickRainAmount();
+    wave.push({
+      delaySec: cursor,
+      title,
+      body: formatSaleBody(method, amount),
+      tagPrefix: "rain",
+    });
+    cursor += nextRainDelaySec();
+  }
+  return wave;
 }
 
 function setupRainLoop() {
-  const scheduleNext = () => {
-    const delay = nextRainDelayMs();
-    rainTimer = setTimeout(async () => {
-      try {
-        const title = ADOOREI_TITLES[Math.floor(Math.random() * ADOOREI_TITLES.length)];
-        const method = Math.random() < 0.78 ? "Pix" : "Cartão de crédito";
-        const amount = pickRainAmount();
-        const body = formatSaleBody(method, amount);
-
-        await fireOne({ title, body, tagPrefix: "rain" });
-        rainCount += 1;
-        setStatus(`Chuva ativa · ${rainCount} venda(s) disparada(s).`, "active");
-        if (rainTimer !== null) {
-          scheduleNext();
-        }
-      } catch (err) {
-        rainTimer = null;
-        setStatus(err.message, "error");
-      }
-    }, delay);
-  };
-
   $("#btn-rain-start").addEventListener("click", async () => {
     try {
       await cancelAllScheduled();
       await ensurePermission();
       rainCount = 0;
 
-      // Fire first one immediately so the user sees it right away
-      const first = generateRandomSale();
-      await fireOne({ title: first.title, body: first.body, tagPrefix: "rain" });
-      rainCount = 1;
-      setStatus("Chuva iniciada · 1ª venda enviada!", "active");
+      const wave = buildRainWave(45);
+      rainCount = wave.length;
+      setStatus(
+        `Chuva enviada (${wave.length} vendas pelos próximos ~45s) — pode sair do app!`,
+        "active"
+      );
 
-      scheduleNext();
+      await scheduleBatch(wave, `Chuva finalizada (${rainCount} vendas enviadas).`);
     } catch (err) {
       setStatus(err.message, "error");
     }
@@ -437,7 +564,7 @@ function setupRainLoop() {
 
   $("#btn-rain-stop").addEventListener("click", async () => {
     await cancelAllScheduled();
-    setStatus(`Chuva parada (${rainCount} vendas enviadas).`, "info");
+    setStatus("Chuva parada.", "info");
   });
 }
 
@@ -502,8 +629,11 @@ async function init() {
   $("#btn-enable").addEventListener("click", async () => {
     try {
       await ensurePermission();
-      await getRegistration();
-      setStatus("Notificações ativadas! Agora você já pode testar ou rodar uma sequência.", "done");
+      await getOrCreatePushSubscription();
+      setStatus(
+        "Push em segundo plano ativo! Agora funciona mesmo saindo do app ou bloqueando a tela.",
+        "done"
+      );
     } catch (err) {
       setStatus(err.message, "error");
     }
@@ -512,12 +642,18 @@ async function init() {
   $("#btn-test").addEventListener("click", async () => {
     try {
       await ensurePermission();
-      await fireOne({
-        title: "🥳 Piscou, sorriu, a venda saiu",
-        body: "Nova Venda: Pix - R$ 44,80",
-        tagPrefix: "test",
-      });
-      setStatus("Teste enviado! Bloqueie o iPhone ou puxe a Central de Notificações.", "done");
+      setStatus("Enviando teste em 3s — pode sair do app ou bloquear o iPhone!", "active");
+      await scheduleBatch(
+        [
+          {
+            delaySec: 3,
+            title: "🥳 Piscou, sorriu, a venda saiu",
+            body: "Nova Venda: Pix - R$ 44,80",
+            tagPrefix: "test",
+          },
+        ],
+        "Teste enviado via Push!"
+      );
     } catch (err) {
       setStatus(err.message, "error");
     }
@@ -527,7 +663,10 @@ async function init() {
     try {
       const scenario = SCENARIOS[scenarioSelect.value];
       if (!scenario) return;
-      setStatus(`Sequência iniciada (${scenario.items.length} vendas) — pode bloquear a tela!`, "active");
+      setStatus(
+        `Sequência iniciada (${scenario.items.length} vendas) — pode sair do app ou bloquear a tela!`,
+        "active"
+      );
       await scheduleBatch(scenario.items, "Sequência finalizada! Veja na tela de bloqueio.");
     } catch (err) {
       setStatus(err.message, "error");
@@ -540,11 +679,21 @@ async function init() {
   });
 
   try {
-    await getRegistration();
+    const reg = await getRegistration();
     if (isIOSDevice() && !isStandaloneMode()) {
       setStatus("Adicione à Tela de Início do iPhone e abra pelo ícone Adoorei.", "info");
     } else if ("Notification" in window && Notification.permission === "granted") {
-      setStatus("Pronto! Toque em Testar uma ou inicie uma sequência.", "done");
+      // Ensure push subscription is registered silently if permission already granted
+      await getOrCreatePushSubscription().catch(() => {});
+      const hasSub = await reg.pushManager?.getSubscription();
+      if (hasSub) {
+        setStatus(
+          "Push em segundo plano pronto! Pode iniciar uma sequência e sair do app.",
+          "done"
+        );
+      } else {
+        setStatus("Toque em Ativar notificações para registrar o Push no iPhone.", "info");
+      }
     } else {
       setStatus("Toque em Ativar notificações para começar.", "info");
     }

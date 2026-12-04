@@ -104,15 +104,15 @@ export const QUICK_SALES = [
 
 export const SCENARIOS = {
   pilhaDaFoto: {
-    label: "Pilha igual da foto (7 vendas · ~22s)",
+    label: "Pilha igual da foto (7 vendas · ~17s)",
     items: [
-      { delaySec: 3, title: "🥳 Piscou, sorriu, a venda saiu", body: "Nova Venda: Pix - R$ 51,48" },
-      { delaySec: 6, title: "Ao infinito e além! 🚀", body: "Nova Venda: Cartão de crédito - R$ 68,09" },
-      { delaySec: 9, title: "💸 Maoê, quem quer dinheiro?", body: "Nova Venda: Pix - R$ 44,80" },
-      { delaySec: 12, title: "🌪️ Mais uma venda Ludmillo", body: "Nova Venda: Pix - R$ 59,90" },
-      { delaySec: 15, title: "🤑 Avisa o china que tá voando hoje", body: "Nova Venda: Pix - R$ 111,69" },
-      { delaySec: 18, title: "🤑 Avisa o china que tá voando hoje", body: "Nova Venda: Pix - R$ 44,80" },
-      { delaySec: 22, title: "🥳 Piscou, sorriu, a venda saiu", body: "Nova Venda: Pix - R$ 44,80" },
+      { delaySec: 2, title: "🥳 Piscou, sorriu, a venda saiu", body: "Nova Venda: Pix - R$ 51,48" },
+      { delaySec: 4, title: "Ao infinito e além! 🚀", body: "Nova Venda: Cartão de crédito - R$ 68,09" },
+      { delaySec: 6, title: "💸 Maoê, quem quer dinheiro?", body: "Nova Venda: Pix - R$ 44,80" },
+      { delaySec: 9, title: "🌪️ Mais uma venda Ludmillo", body: "Nova Venda: Pix - R$ 59,90" },
+      { delaySec: 11, title: "🤑 Avisa o china que tá voando hoje", body: "Nova Venda: Pix - R$ 111,69" },
+      { delaySec: 14, title: "🤑 Avisa o china que tá voando hoje", body: "Nova Venda: Pix - R$ 44,80" },
+      { delaySec: 17, title: "🥳 Piscou, sorriu, a venda saiu", body: "Nova Venda: Pix - R$ 44,80" },
     ],
   },
 

@@ -1,4 +1,4 @@
-/* Service worker — dispara notificações estilo Adoorei (inclusive em background curto no iOS via waitUntil) */
+/* Service worker — suporta Web Push real (APNs / iOS background) e fallback local */
 
 const activeTimers = new Set();
 let activeBatchResolve = null;
@@ -22,6 +22,33 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+/* Web Push real (acorda o iPhone mesmo com o app fechado ou tela bloqueada) */
+self.addEventListener("push", (event) => {
+  let payload = {};
+  if (event.data) {
+    try {
+      payload = event.data.json();
+    } catch {
+      payload = { body: event.data.text() };
+    }
+  }
+
+  const title = payload.title || "🥳 Piscou, sorriu, a venda saiu";
+  const body = payload.body || "Nova Venda: Pix - R$ 44,80";
+  const tag = payload.tag || `adoorei-${Date.now()}`;
+
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      tag,
+      icon: payload.icon || "/icons/icon-192.png",
+      badge: payload.badge || "/icons/icon-192.png",
+      data: { url: payload.url || "/" },
+    })
+  );
+});
+
+/* Fallback local quando o app está aberto */
 self.addEventListener("message", (event) => {
   const data = event.data;
   if (!data || !data.type) return;
@@ -32,7 +59,6 @@ self.addEventListener("message", (event) => {
       self.registration.showNotification(title, {
         icon: "/icons/icon-192.png",
         badge: "/icons/icon-192.png",
-        requireInteraction: false,
         ...options,
       })
     );
@@ -69,7 +95,6 @@ self.addEventListener("message", (event) => {
             .showNotification(item.title, {
               icon: "/icons/icon-192.png",
               badge: "/icons/icon-192.png",
-              requireInteraction: false,
               ...item.options,
             })
             .catch(() => {})
@@ -85,10 +110,11 @@ self.addEventListener("message", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
+  const targetUrl = event.notification.data?.url || "/";
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
       if (clients.length > 0) return clients[0].focus();
-      return self.clients.openWindow("/");
+      return self.clients.openWindow(targetUrl);
     })
   );
 });

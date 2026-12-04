@@ -1,6 +1,8 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import vapidPublicKeyHandler from "../api/vapid-public-key.js";
+import pushHandler from "../api/push.js";
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = process.cwd();
@@ -17,10 +19,21 @@ const MIME_TYPES = {
   ".ico": "image/x-icon",
 };
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const urlPath = (req.url || "/").split("?")[0];
+
+  if (urlPath === "/api/vapid-public-key") {
+    await vapidPublicKeyHandler(req, res);
+    return;
+  }
+
+  if (urlPath === "/api/push") {
+    await pushHandler(req, res);
+    return;
+  }
+
   const safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, "");
-  let filePath = path.join(ROOT, safePath === "/" || safePath === "\\" ? "index.html" : safePath);
+  const filePath = path.join(ROOT, safePath === "/" || safePath === "\\" ? "index.html" : safePath);
 
   if (!filePath.startsWith(ROOT)) {
     res.writeHead(403);
